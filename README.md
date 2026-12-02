@@ -21,7 +21,7 @@ Desktop application for monitoring heart rate (Bluetooth LE straps such as the C
 .\install_windows.ps1
 ```
 
-This creates an environment under `%LOCALAPPDATA%ntmonitor` (an editable
+This creates an environment under `%LOCALAPPDATA%\antmonitor` (an editable
 install of this repo, so `git pull` updates the app) and adds a
 **Heart Rate Monitor** shortcut to the Start Menu and Desktop. It runs without
 a console window and can be pinned to the taskbar. It uses a uv-managed Python
