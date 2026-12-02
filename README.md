@@ -1,10 +1,13 @@
-# ANT+ Heart Rate Monitor
+# ANT+ / Bluetooth Heart Rate Monitor
 
-Desktop application for monitoring ANT+ heart rate sensors with a clean, always-on-top overlay mode.
+Desktop application for monitoring heart rate (Bluetooth LE straps such as the Coospo H6, or ANT+ via USB dongle) plus FreeStyle Libre glucose (via LibreLinkUp), with a clean, always-on-top overlay mode.
 
 ## Features
 
-- 🏃 Real-time heart rate monitoring from ANT+ devices (watches, chest straps)
+- 🏃 Real-time heart rate from Bluetooth LE straps (Coospo H6 preferred) or ANT+ devices (watches, chest straps); BLE wins when both are live
+- 🩸 FreeStyle Libre glucose with trend arrow via LibreLinkUp (optional)
+- 📈 10-minute graph behind the readout: BPM scale on the left, glucose scale on the right
+- 🔍 Text scales with the window, so it can be shrunk to a tiny readout
 - 📍 Always stays on top of other windows
 - 🎨 Transparent overlay mode (press 'O')
 - 🖱️ Drag anywhere to move
@@ -42,9 +45,24 @@ antmonitor
 ## Requirements
 
 - Python 3.9+
-- ANT+ USB dongle (e.g., Garmin AP2USB1.05)
-- ANT+ heart rate monitor (watch or chest strap)
+- A Bluetooth LE heart rate strap (e.g. Coospo H6) and a PC with Bluetooth, **or**
+  an ANT+ USB dongle (e.g., Garmin AP2USB1.05) and ANT+ heart rate monitor
 - macOS/Linux: libusb (`brew install libusb` or `apt install libusb-1.0-0`)
+
+## FreeStyle Libre glucose (optional)
+
+Glucose is read from LibreLinkUp (the follower app's cloud service), so set up
+sharing from the LibreLink phone app to a LibreLinkUp account first. Then create
+`~/.antmonitor/librelinkup.json` (or point `ANTMONITOR_LLU_CONFIG` at another file):
+
+```json
+{ "email": "you@example.com", "password": "...", "region": "" }
+```
+
+`region` can be left blank; the login follows LibreLinkUp's region redirect.
+Readings refresh every minute. LibreLinkUp's own history has 5-minute
+resolution and ends ~20 minutes before the live value, so that stretch is drawn
+as a dashed line until the app has recorded real readings.
 
 ## Keyboard Shortcuts
 

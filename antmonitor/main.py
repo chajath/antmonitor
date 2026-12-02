@@ -1,16 +1,27 @@
 #!/usr/bin/env python3
 """Refactored ANT+ Heart Rate Monitor with model/UI separation."""
+import os
 import sys
+import json
+import math
+import time
+import hashlib
 import logging
 import threading
-import platform
-from ctypes import c_void_p
+import urllib.error
+import urllib.request
+from collections import deque
+from datetime import datetime, timezone
+from pathlib import Path
 from PyQt6.QtWidgets import QApplication, QMainWindow, QLabel, QVBoxLayout, QWidget
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QTimer, QObject
-from PyQt6.QtGui import QFont, QKeySequence, QShortcut, QPalette, QColor
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QObject, QPointF, QRectF
+from PyQt6.QtGui import (QFont, QKeySequence, QShortcut, QColor, QPainter, QPen,
+                         QPainterPath, QLinearGradient, QBrush)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+# openant logs a USB read-timeout warning every second while no ANT+ device is in range
+logging.getLogger("openant.base.ant").setLevel(logging.ERROR)
 
 try:
     from openant.easy.node import Node
@@ -104,27 +115,582 @@ class AntWorker(QThread):
         self.wait()
 
 
-class Model(QObject):
-    bpm_changed = pyqtSignal(int)
-    status_changed = pyqtSignal(str)
+HR_SERVICE_UUID = "0000180d-0000-1000-8000-00805f9b34fb"
+HR_MEASUREMENT_UUID = "00002a37-0000-1000-8000-00805f9b34fb"
+# Name prefixes of preferred BLE straps (Coospo H6 advertises as e.g. "H6M 40977")
+PREFERRED_BLE_NAMES = ("H6", "COOSPO")
+
+
+def parse_hr_measurement(data: bytes) -> int:
+    """Parse a BLE Heart Rate Measurement (0x2A37) notification into BPM."""
+    if not data:
+        return 0
+    if data[0] & 0x01:  # 16-bit heart rate value
+        return int.from_bytes(data[1:3], "little") if len(data) >= 3 else 0
+    return data[1] if len(data) >= 2 else 0
+
+
+class BleWorker(QThread):
+    """Connects to a Bluetooth LE heart rate strap (e.g. Coospo H6) and streams BPM."""
+    bpm_update = pyqtSignal(int)
+    status_update = pyqtSignal(str)
 
     def __init__(self):
         super().__init__()
-        self.worker = AntWorker()
-        self.worker.bpm_update.connect(self.bpm_changed)
-        self.worker.status_update.connect(self.status_changed)
+        self.running = True
+        self.device_name = None
 
-    def start(self):
-        self.worker.start()
+    def run(self):
+        try:
+            import bleak  # noqa: F401
+        except ImportError:
+            self.status_update.emit("BLE unavailable (pip install bleak)")
+            return
+        import asyncio
+        try:
+            asyncio.run(self._main())
+        except Exception as e:
+            logger.warning("BLE worker stopped: %s", e)
+            self.status_update.emit(f"BLE error: {e}")
+
+    async def _find_device(self):
+        from bleak import BleakScanner
+        found = await BleakScanner.discover(timeout=5.0, return_adv=True)
+        candidates = [
+            (d, adv) for d, adv in found.values()
+            if HR_SERVICE_UUID in [u.lower() for u in adv.service_uuids]
+        ]
+        if not candidates:
+            return None
+
+        def rank(item):
+            d, adv = item
+            name = (d.name or adv.local_name or "").upper()
+            preferred = any(name.startswith(p) for p in PREFERRED_BLE_NAMES)
+            return (0 if preferred else 1, -(adv.rssi or -999))
+
+        candidates.sort(key=rank)
+        return candidates[0][0]
+
+    async def _main(self):
+        import asyncio
+        from bleak import BleakClient
+
+        while self.running:
+            self.status_update.emit("Scanning Bluetooth...")
+            try:
+                device = await self._find_device()
+            except Exception as e:
+                logger.warning("BLE scan failed: %s", e)
+                device = None
+            if device is None:
+                await asyncio.sleep(2)
+                continue
+
+            self.device_name = device.name or device.address
+            logger.info("Connecting to BLE HR device %s (%s)", self.device_name, device.address)
+            disconnected = asyncio.Event()
+            try:
+                async with BleakClient(device, disconnected_callback=lambda _c: disconnected.set()) as client:
+                    def on_notify(_char, data: bytearray):
+                        bpm = parse_hr_measurement(bytes(data))
+                        if bpm > 0:
+                            self.bpm_update.emit(bpm)
+
+                    await client.start_notify(HR_MEASUREMENT_UUID, on_notify)
+                    self.status_update.emit(f"Connected: {self.device_name}")
+                    while self.running and not disconnected.is_set():
+                        await asyncio.sleep(0.2)
+            except Exception as e:
+                logger.warning("BLE connection to %s failed: %s", self.device_name, e)
+            if self.running:
+                self.status_update.emit("BLE disconnected, retrying...")
+                await asyncio.sleep(1)
 
     def stop(self):
-        self.worker.stop()
+        self.running = False
+        self.wait(3000)
+
+
+HISTORY_SECS = 10 * 60  # heart rate graph window
+
+LLU_CONFIG_PATH = Path(os.environ.get(
+    "ANTMONITOR_LLU_CONFIG", Path.home() / ".antmonitor" / "librelinkup.json"))
+LLU_POLL_SECS = 60
+GLUCOSE_MAX_GAP_SECS = 6 * 60  # longer gaps between readings are drawn as interpolated
+TREND_ARROWS = {1: "↓", 2: "↘", 3: "→", 4: "↗", 5: "↑"}
+
+
+class LibreLinkUpError(Exception):
+    pass
+
+
+class LibreLinkUpClient:
+    """Minimal LibreLinkUp (follower) API client, same endpoints the LibreLinkUp app uses."""
+
+    def __init__(self, email, password, region=None):
+        self.email = email
+        self.password = password
+        self.region = region
+        self.token = None
+        self.account_id = None
+
+    @property
+    def base(self):
+        if self.region and self.region != "global":
+            return f"https://api-{self.region}.libreview.io/llu"
+        return "https://api.libreview.io/llu"
+
+    def _request(self, path, body=None, auth=True):
+        headers = {
+            "product": "llu.android",
+            "version": "4.16.0",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+        }
+        if auth:
+            headers["Authorization"] = f"Bearer {self.token}"
+            headers["Account-Id"] = hashlib.sha256(self.account_id.encode()).hexdigest()
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.base + path, data=data, headers=headers,
+                                     method="POST" if data else "GET")
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                return json.loads(resp.read().decode())
+        except urllib.error.HTTPError as e:
+            if e.code == 401:
+                self.token = None
+            raise LibreLinkUpError(f"HTTP {e.code}") from e
+
+    def login(self):
+        for _ in range(3):
+            r = self._request("/auth/login", {"email": self.email, "password": self.password}, auth=False)
+            data = r.get("data") or {}
+            if data.get("redirect") and data.get("region"):
+                self.region = data["region"]
+                continue
+            status = r.get("status")
+            if status == 4:
+                raise LibreLinkUpError("accept the updated terms in the LibreLinkUp phone app")
+            if status != 0 or "authTicket" not in data:
+                msg = (r.get("error") or {}).get("message") or f"status {status}"
+                raise LibreLinkUpError(f"login failed: {msg}")
+            self.token = data["authTicket"]["token"]
+            self.account_id = data["user"]["id"]
+            return
+        raise LibreLinkUpError("login failed: too many region redirects")
+
+    @staticmethod
+    def _parse_ts(m):
+        try:
+            return datetime.strptime(m["FactoryTimestamp"], "%m/%d/%Y %I:%M:%S %p") \
+                .replace(tzinfo=timezone.utc).timestamp()
+        except (KeyError, ValueError, TypeError):
+            return None
+
+    def latest(self):
+        """Latest reading plus recent history (graph endpoint, ~15 min resolution)."""
+        if not self.token:
+            self.login()
+        r = self._request("/connections")
+        conns = r.get("data") or []
+        if not conns:
+            raise LibreLinkUpError("no LibreLinkUp connections (is sharing set up?)")
+        conn = conns[0]
+        history = []
+        try:
+            g = self._request(f"/connections/{conn['patientId']}/graph").get("data") or {}
+            conn = g.get("connection") or conn
+            for item in g.get("graphData") or []:
+                ts = self._parse_ts(item)
+                if ts is not None and item.get("ValueInMgPerDl") is not None:
+                    history.append((ts, item["ValueInMgPerDl"]))
+        except (LibreLinkUpError, KeyError) as e:
+            logger.debug("LibreLinkUp graph unavailable: %s", e)
+        m = conn.get("glucoseMeasurement") or {}
+        ts = self._parse_ts(m)
+        if ts is not None and m.get("ValueInMgPerDl") is not None:
+            history.append((ts, m["ValueInMgPerDl"]))
+        return {
+            "mgdl": m.get("ValueInMgPerDl"),
+            "value": m.get("Value"),
+            "mmol": m.get("GlucoseUnits") == 0,
+            "trend": TREND_ARROWS.get(m.get("TrendArrow"), ""),
+            "timestamp": ts,
+            "target_low": conn.get("targetLow") or 70,
+            "target_high": conn.get("targetHigh") or 180,
+            "history": history,
+        }
+
+
+class GlucoseWorker(QThread):
+    """Polls LibreLinkUp for the latest FreeStyle Libre reading."""
+    glucose_update = pyqtSignal(dict)
+    status_update = pyqtSignal(str)
+
+    def __init__(self):
+        super().__init__()
+        self.running = True
+
+    def run(self):
+        if not LLU_CONFIG_PATH.exists():
+            self.status_update.emit(f"disabled (no credentials at {LLU_CONFIG_PATH})")
+            return
+        try:
+            cfg = json.loads(LLU_CONFIG_PATH.read_text(encoding="utf-8"))
+            if not cfg.get("email") or not cfg.get("password"):
+                self.status_update.emit(f"disabled (fill in email/password in {LLU_CONFIG_PATH})")
+                return
+            client = LibreLinkUpClient(cfg["email"], cfg["password"], cfg.get("region"))
+        except Exception as e:
+            self.status_update.emit(f"bad config {LLU_CONFIG_PATH}: {e}")
+            return
+
+        while self.running:
+            try:
+                reading = client.latest()
+                self.glucose_update.emit(reading)
+                logger.debug("Glucose %s", reading)
+            except Exception as e:
+                self.status_update.emit(f"error: {e}")
+            for _ in range(LLU_POLL_SECS * 4):
+                if not self.running:
+                    return
+                self.msleep(250)
+
+    def stop(self):
+        self.running = False
+        self.wait(3000)
+
+
+class HrDisplay(QWidget):
+    """BPM + glucose readout drawn on top of a heart-rate-over-time graph.
+
+    Everything is painted directly so text scales with the widget size
+    (down to ~20px for the heart rate when the window is minified).
+    """
+    MIN_BPM_PX = 20
+    AXIS_MIN_HEIGHT = 80  # hide axis labels below this widget height
+
+    def __init__(self, model, dark: bool, parent=None):
+        super().__init__(parent)
+        self.model = model
+        self.dark = dark
+        self.bpm = None
+        self.glucose = None
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, dark)
+        self.setMinimumSize(60, 24)
+        model.bpm_changed.connect(self._on_bpm)
+        model.glucose_changed.connect(self._on_glucose)
+        self.startTimer(30_000)  # keep glucose age/staleness fresh
+
+    def _on_bpm(self, bpm):
+        self.bpm = bpm
+        self.update()
+
+    def _on_glucose(self, g):
+        self.glucose = g
+        self.update()
+
+    def timerEvent(self, _e):
+        self.update()
+
+    def _glucose_text(self):
+        """Returns (text, QColor) for the latest glucose reading, or None."""
+        g = self.glucose
+        if not g or g.get("mgdl") is None:
+            return None
+        mgdl = g["mgdl"]
+        text = f"{g['value']:.1f}" if g["mmol"] else f"{mgdl:.0f}"
+        if g["trend"]:
+            text += f" {g['trend']}"
+        age_min = (time.time() - g["timestamp"]) / 60 if g.get("timestamp") else 0
+        if age_min > 10:
+            return f"{text} ({age_min:.0f}m)", QColor("#888888")
+        if mgdl < g["target_low"]:
+            color = "#ff5050" if self.dark else "#c00000"
+        elif mgdl > g["target_high"]:
+            color = "#ffb030" if self.dark else "#c06000"
+        else:
+            color = "#60e070" if self.dark else "#008000"
+        return text, QColor(color)
+
+    def paintEvent(self, _e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        r = QRectF(self.rect())
+        if self.dark:
+            bg = QPainterPath()
+            bg.addRoundedRect(r, 6, 6)
+            p.fillPath(bg, QColor(0, 0, 0, 140))
+        else:
+            p.fillRect(r, QColor(240, 240, 240))
+
+        show_axes = r.height() >= self.AXIS_MIN_HEIGHT
+        p.setFont(QFont("Arial", 7))
+        fm = p.fontMetrics()
+        if show_axes:
+            label_w = fm.horizontalAdvance("200") + 5
+            half = fm.height() / 2
+            plot = r.adjusted(label_w, fm.height() + half + 2, -label_w, -half - 2)
+        else:
+            label_w = 0
+            plot = r.adjusted(2, 2, -2, -2)
+
+        self._paint_graph(p, r, plot, fm, label_w, show_axes)
+        self._paint_readout(p, plot)
+
+    @staticmethod
+    def _nice_scale(values, min_span, steps):
+        """Round a value range to tick multiples. Returns (lo, hi, step)."""
+        lo, hi = min(values), max(values)
+        if hi - lo < min_span:  # keep small fluctuations from looking dramatic
+            mid = (hi + lo) / 2
+            lo, hi = mid - min_span / 2, mid + min_span / 2
+        step = next((s for s in steps if (hi - lo) / s <= 4), steps[-1])
+        lo = math.floor(lo / step) * step
+        hi = math.ceil(hi / step) * step
+        if hi == lo:
+            hi = lo + step
+        return lo, hi, step
+
+    def _glucose_points(self):
+        """Glucose (wall time, display-unit value) in the window, plus the reading just
+        before it so the line enters from the left edge."""
+        g = self.glucose or {}
+        factor = 1 / 18.0182 if g.get("mmol") else 1.0
+        now = time.time()
+        items = sorted(self.model.glucose_history.items())
+        inside = [(t, v * factor) for t, v in items if now - t <= HISTORY_SECS]
+        before = [(t, v * factor) for t, v in items if now - t > HISTORY_SECS]
+        if before:
+            inside.insert(0, before[-1])
+        return inside, bool(g.get("mmol"))
+
+    def _paint_graph(self, p, r, plot, fm, label_w, show_axes):
+        now_m = time.monotonic()
+        now_w = time.time()
+        hr = [(t, b) for t, b in self.model.hr_history if now_m - t <= HISTORY_SECS]
+        gl, mmol = self._glucose_points()
+        if len(hr) < 2 and not gl:
+            return
+
+        grid_c = QColor(255, 255, 255, 40) if self.dark else QColor(0, 0, 0, 30)
+        red = (255, 85, 100) if self.dark else (230, 40, 60)
+        green = (90, 220, 110) if self.dark else (0, 140, 40)
+
+        def xpos(age):
+            return plot.right() - age / HISTORY_SECS * plot.width()
+
+        def scale_y(lo, hi):
+            return lambda v: plot.bottom() - (v - lo) / (hi - lo) * plot.height()
+
+        def axis_label(y, txt, color, left):
+            if not show_axes:
+                return
+            p.setPen(QColor(*color, 200))
+            if left:
+                rect = QRectF(r.left(), y - fm.height() / 2, label_w - 3, fm.height())
+                align = Qt.AlignmentFlag.AlignRight
+            else:
+                rect = QRectF(plot.right() + 3, y - fm.height() / 2, label_w, fm.height())
+                align = Qt.AlignmentFlag.AlignLeft
+            p.drawText(rect, int(align | Qt.AlignmentFlag.AlignVCenter), txt)
+
+        p.save()
+        # Vertical grid every 2 minutes, time labels along the top
+        for mins in range(0, HISTORY_SECS // 60 + 1, 2):
+            x = xpos(mins * 60)
+            p.setPen(QPen(grid_c, 1, Qt.PenStyle.DotLine))
+            p.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
+            if show_axes:
+                p.setPen(QColor(255, 255, 255, 140) if self.dark else QColor(0, 0, 0, 120))
+                txt = "now" if mins == 0 else f"-{mins}m"
+                tw = fm.horizontalAdvance(txt)
+                p.drawText(QPointF(min(max(x - tw / 2, plot.left()), plot.right() - tw),
+                                   r.top() + fm.ascent() + 1), txt)
+
+        # Heart rate: horizontal grid + left scale + filled line
+        if len(hr) >= 2:
+            lo, hi, step = self._nice_scale([b for _, b in hr], 20, (5, 10, 20, 50))
+            ypos = scale_y(lo, hi)
+            v = lo
+            while v <= hi:
+                p.setPen(QPen(grid_c, 1))
+                p.drawLine(QPointF(plot.left(), ypos(v)), QPointF(plot.right(), ypos(v)))
+                axis_label(ypos(v), str(int(v)), red, left=True)
+                v += step
+
+            line = QPainterPath(QPointF(xpos(now_m - hr[0][0]), ypos(hr[0][1])))
+            for t, b in hr[1:]:
+                line.lineTo(QPointF(xpos(now_m - t), ypos(b)))
+            area = QPainterPath(line)
+            area.lineTo(QPointF(xpos(now_m - hr[-1][0]), plot.bottom()))
+            area.lineTo(QPointF(xpos(now_m - hr[0][0]), plot.bottom()))
+            area.closeSubpath()
+            grad = QLinearGradient(0, plot.top(), 0, plot.bottom())
+            grad.setColorAt(0, QColor(*red, 70 if self.dark else 55))
+            grad.setColorAt(1, QColor(*red, 5))
+            p.fillPath(area, QBrush(grad))
+            p.setPen(QPen(QColor(*red, 170 if self.dark else 120), 1.5))
+            p.drawPath(line)
+
+        # Glucose: right scale + line, clipped to the plot area
+        if gl:
+            lo, hi, step = self._nice_scale([v for _, v in gl], 2 if mmol else 40,
+                                            (1, 2, 5) if mmol else (10, 20, 50, 100))
+            ypos = scale_y(lo, hi)
+            v = lo
+            while v <= hi + 1e-9:
+                if len(hr) < 2:
+                    p.setPen(QPen(grid_c, 1))
+                    p.drawLine(QPointF(plot.left(), ypos(v)), QPointF(plot.right(), ypos(v)))
+                axis_label(ypos(v), f"{v:g}", green, left=False)
+                v += step
+
+            p.setClipRect(plot)
+            solid = QPen(QColor(*green, 200 if self.dark else 170), 2)
+            # LibreLinkUp history is 5-min and ends ~20 min before the live value;
+            # draw unmeasured stretches as a faint dashed bridge instead of real data.
+            bridge = QPen(QColor(*green, 110), 1.5, Qt.PenStyle.DashLine)
+            for (t0, v0), (t1, v1) in zip(gl, gl[1:]):
+                p.setPen(solid if t1 - t0 <= GLUCOSE_MAX_GAP_SECS else bridge)
+                p.drawLine(QPointF(xpos(now_w - t0), ypos(v0)), QPointF(xpos(now_w - t1), ypos(v1)))
+            p.setPen(solid)
+            last_t, last_v = gl[-1]
+            if now_w - last_t <= HISTORY_SECS:
+                p.setBrush(QColor(*green, 220))
+                p.drawEllipse(QPointF(xpos(now_w - last_t), ypos(last_v)), 2.5, 2.5)
+        p.restore()
+
+    def _paint_readout(self, p, plot):
+        """Heart rate, with glucose to its right, sized to fit the plot area."""
+        bpm_text = str(self.bpm) if self.bpm else "--"
+        gl = self._glucose_text()
+
+        def fonts(px):
+            bf = QFont("Arial")
+            bf.setBold(True)
+            bf.setPixelSize(max(1, int(px)))
+            gf = QFont("Arial")
+            gf.setFamilies(["Arial", "Segoe UI Symbol", "Apple Symbols"])  # trend arrows
+            gf.setBold(True)
+            gf.setPixelSize(max(1, int(px * 0.5)))
+            return bf, gf
+
+        def widths(px):
+            bf, gf = fonts(px)
+            p.setFont(bf)
+            bw = p.fontMetrics().horizontalAdvance(bpm_text)
+            gw = 0
+            if gl:
+                p.setFont(gf)
+                gw = p.fontMetrics().horizontalAdvance(gl[0]) + px * 0.25
+            return bw, gw
+
+        # Digit cap height is ~0.72em: fill most of the plot height, then fit width
+        px = plot.height() * 0.9 / 0.72
+        bw, gw = widths(px)
+        avail = plot.width() * 0.92
+        if bw + gw > avail:
+            px *= avail / (bw + gw)
+        px = max(self.MIN_BPM_PX, px)
+        bw, gw = widths(px)
+        bf, gf = fonts(px)
+
+        p.setFont(bf)
+        x = plot.center().x() - (bw + gw) / 2
+        baseline = plot.center().y() + p.fontMetrics().capHeight() / 2
+        p.setPen(QColor(255, 255, 255, 235) if self.dark else QColor(0, 0, 0))
+        p.drawText(QPointF(x, baseline), bpm_text)
+        if gl:
+            p.setFont(gf)
+            p.setPen(gl[1])
+            p.drawText(QPointF(x + bw + px * 0.25, baseline), gl[0])
+
+
+class Model(QObject):
+    """Combines BLE and ANT+ sources; BLE (Coospo H6) wins whenever it is live."""
+    bpm_changed = pyqtSignal(int)
+    status_changed = pyqtSignal(str)
+    source_changed = pyqtSignal(str)
+    glucose_changed = pyqtSignal(dict)
+
+    BLE_STALE_SECS = 5.0
+
+    def __init__(self):
+        super().__init__()
+        self._last_ble = 0.0
+        self._source = None
+
+        self.ble_worker = BleWorker()
+        self.ble_worker.bpm_update.connect(self._on_ble_bpm)
+        self.ble_worker.status_update.connect(lambda s: self._log_status("BLE", s))
+
+        self.ant_worker = AntWorker()
+        self.ant_worker.bpm_update.connect(self._on_ant_bpm)
+        self.ant_worker.status_update.connect(lambda s: self._log_status("ANT+", s))
+
+        self.hr_history = deque()  # (monotonic time, bpm)
+        self.glucose_worker = GlucoseWorker()
+        self.glucose_history = {}  # wall-clock timestamp -> mg/dL
+        self.glucose_worker.glucose_update.connect(self._on_glucose)
+        self.glucose_worker.status_update.connect(lambda s: self._log_status("Libre", s))
+
+    def _log_status(self, src, status):
+        logger.info("[%s] %s", src, status)
+        self.status_changed.emit(f"{src}: {status}")
+
+    def _set_source(self, source):
+        if source != self._source:
+            self._source = source
+            logger.info("Displaying heart rate from %s", source)
+            self.source_changed.emit(source)
+
+    def _on_ble_bpm(self, bpm):
+        self._last_ble = time.monotonic()
+        logger.debug("BLE bpm %d", bpm)
+        self._set_source(f"{self.ble_worker.device_name or 'BLE'} (BLE)")
+        self._push_bpm(bpm)
+
+    def _on_ant_bpm(self, bpm):
+        if time.monotonic() - self._last_ble < self.BLE_STALE_SECS:
+            return  # BLE strap is live; prefer it
+        self._set_source("ANT+")
+        self._push_bpm(bpm)
+
+    def _push_bpm(self, bpm):
+        now = time.monotonic()
+        self.hr_history.append((now, bpm))
+        while self.hr_history and now - self.hr_history[0][0] > HISTORY_SECS:
+            self.hr_history.popleft()
+        self.bpm_changed.emit(bpm)
+
+    def _on_glucose(self, g):
+        cutoff = time.time() - 2 * 3600
+        for ts, mgdl in g.get("history", []):
+            self.glucose_history[ts] = mgdl
+        for ts in [t for t in self.glucose_history if t < cutoff]:
+            del self.glucose_history[ts]
+        self.glucose_changed.emit(g)
+
+    def start(self):
+        self.ble_worker.start()
+        self.ant_worker.start()
+        self.glucose_worker.start()
+
+    def stop(self):
+        self.glucose_worker.stop()
+        self.ble_worker.stop()
+        self.ant_worker.stop()
 
 
 class OverlayWindow(QMainWindow):
     closed = pyqtSignal()
 
-    def __init__(self):
+    def __init__(self, model):
         super().__init__(None)
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -136,11 +702,8 @@ class OverlayWindow(QMainWindow):
         self.setCentralWidget(central)
         layout = QVBoxLayout(central)
 
-        self.bpm_label = QLabel("--")
-        self.bpm_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.bpm_label.setFont(QFont("Arial", 72, QFont.Weight.Bold))
-        self.bpm_label.setStyleSheet("color: rgba(255,255,255,230); background-color: rgba(0,0,0,140); padding:8px; border-radius:6px;")
-        layout.addWidget(self.bpm_label)
+        self.display = HrDisplay(model, dark=True)
+        layout.addWidget(self.display)
 
         # Shortcuts to close overlay
         sc_o = QShortcut(QKeySequence('O'), self, activated=self.close_overlay)
@@ -153,13 +716,6 @@ class OverlayWindow(QMainWindow):
         self._resizing = False
         self._resize_start = None
         self._mouse_start = None
-
-    def set_bpm(self, bpm: int):
-        self.bpm_label.setText(str(bpm))
-
-    def set_status(self, status: str):
-        # status label removed; ignore status updates
-        pass
 
     def close_overlay(self):
         self.hide()
@@ -183,8 +739,8 @@ class OverlayWindow(QMainWindow):
         g = event.globalPosition().toPoint()
         if self._resizing and self._resize_start is not None and self._mouse_start is not None:
             delta = g - self._mouse_start
-            new_w = max(120, self._resize_start.width() + delta.x())
-            new_h = max(40, self._resize_start.height() + delta.y())
+            new_w = max(60, self._resize_start.width() + delta.x())
+            new_h = max(24, self._resize_start.height() + delta.y())
             self.resize(new_w, new_h)
         elif self._drag_pos is not None:
             try:
@@ -207,31 +763,18 @@ class HeartRateMonitor(QMainWindow):
         self.model = model
         self.setWindowTitle("ANT+ Heart Rate Monitor")
         # Smaller default size for a minimal display area
-        self.setGeometry(100, 100, 220, 120)
+        self.setGeometry(100, 100, 240, 150)
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
 
-        # central widget
-        central = QWidget()
-        pal = central.palette()
-        pal.setColor(QPalette.ColorRole.Window, QColor(240, 240, 240))
-        central.setPalette(pal)
-        central.setAutoFillBackground(True)
-        self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
-
-        self.bpm_label = QLabel("--")
-        self.bpm_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        # Slightly smaller font to fit minimal display
-        self.bpm_label.setFont(QFont("Arial", 48, QFont.Weight.Bold))
-        self.bpm_label.setStyleSheet("color: black; background-color: transparent; padding:6px;")
-        layout.addWidget(self.bpm_label)
+        self.display = HrDisplay(model, dark=False)
+        self.setCentralWidget(self.display)
 
         # overlay window (top-level, not parented)
-        self.overlay = OverlayWindow()
+        self.overlay = OverlayWindow(model)
         self.overlay.closed.connect(self._on_overlay_closed)
 
-        # connect model (only BPM updates are used)
-        self.model.bpm_changed.connect(self._on_bpm)
+        self.model.source_changed.connect(
+            lambda src: self.setWindowTitle(f"Heart Rate - {src}"))
 
         # shortcuts
         sc_o = QShortcut(QKeySequence('O'), self, activated=self.toggle_overlay)
@@ -239,19 +782,10 @@ class HeartRateMonitor(QMainWindow):
         sc_esc = QShortcut(QKeySequence('Esc'), self, activated=self.exit_overlay)
         sc_esc.setContext(Qt.ShortcutContext.ApplicationShortcut)
 
-    def _on_bpm(self, bpm: int):
-        self.bpm_label.setText(str(bpm))
-        self.overlay.set_bpm(bpm)
-
 
     def toggle_overlay(self):
         if self.overlay.isVisible():
             self.overlay.hide()
-            # restore main window appearance
-            try:
-                self.bpm_label.setStyleSheet("color: black; background-color: transparent; padding:6px;")
-            except Exception:
-                pass
             self.show()
             self.raise_()
         else:
