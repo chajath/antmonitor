@@ -27,6 +27,19 @@ install of this repo, so `git pull` updates the app) and adds a
 a console window and can be pinned to the taskbar. It uses a uv-managed Python
 because the Microsoft Store Python makes the taskbar show the Python icon.
 
+### macOS app (~/Applications)
+
+```bash
+./install_macos.sh            # Glucose Monitor.app only
+./install_macos.sh --with-hr  # also Heart Rate Monitor.app (BLE / ANT+)
+```
+
+Needs `uv` (`brew install uv`). The environment lives in
+`~/Library/Application Support/antmonitor` (an editable install, so `git pull`
+updates the app) and logs go to `antglucose-gui.log` there. The first run
+creates an empty `~/.antmonitor/librelinkup.json` (mode 600) for your
+LibreLinkUp login.
+
 ### Quick Start with uvx
 
 ```bash

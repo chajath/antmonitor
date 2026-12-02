@@ -852,6 +852,91 @@ class HeartRateMonitor(QMainWindow):
         event.accept()
 
 
+class MacStatusItem(QObject):
+    """macOS menu bar readout: glucose (and heart rate when live), with a small menu."""
+
+    def __init__(self, model, window):
+        super().__init__()
+        import AppKit
+        self.AppKit = AppKit
+        self.model = model
+        self.glucose = None
+        self.bpm = None
+        self.bpm_at = 0.0
+
+        # pyobjc class names are global; define the menu target class once per process
+        target_cls = MacStatusItem.__dict__.get("_target_cls")
+        if target_cls is None:
+            class AntmonitorStatusTarget(AppKit.NSObject):
+                def showWindow_(self, _sender):
+                    self.on_show()
+
+                def quitApp_(self, _sender):
+                    QApplication.quit()
+            target_cls = MacStatusItem._target_cls = AntmonitorStatusTarget
+        self.target = target_cls.alloc().init()
+        self.target.on_show = lambda: (window.exit_overlay(), window.showNormal(),
+                                       window.raise_(), window.activateWindow())
+
+        bar = AppKit.NSStatusBar.systemStatusBar()
+        self.item = bar.statusItemWithLength_(AppKit.NSVariableStatusItemLength)
+        menu = AppKit.NSMenu.alloc().init()
+        for title, sel in (("Show Window", "showWindow:"), ("Quit", "quitApp:")):
+            mi = AppKit.NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(title, sel, "")
+            mi.setTarget_(self.target)
+            menu.addItem_(mi)
+        self.item.setMenu_(menu)
+        self._render()
+
+        model.glucose_changed.connect(self._on_glucose)
+        model.bpm_changed.connect(self._on_bpm)
+        self.startTimer(30_000)  # age/staleness
+
+    def _on_glucose(self, g):
+        self.glucose = g
+        self._render()
+
+    def _on_bpm(self, bpm):
+        self.bpm, self.bpm_at = bpm, time.monotonic()
+        self._render()
+
+    def timerEvent(self, _e):
+        self._render()
+
+    def _render(self):
+        AppKit = self.AppKit
+        parts = []  # (text, NSColor or None)
+        if self.bpm is not None and time.monotonic() - self.bpm_at < HR_STALE_SECS:
+            parts.append((f"♥{self.bpm} ", None))
+        g = self.glucose
+        if g and g.get("mgdl") is not None:
+            mgdl = g["mgdl"]
+            value = f"{g['value']:.1f}" if g["mmol"] else f"{mgdl:.0f}"
+            text = f"{value}{g['trend'] or ''}"
+            age_min = (time.time() - g["timestamp"]) / 60 if g.get("timestamp") else 0
+            if age_min > 10:
+                parts.append((f"{text} ({age_min:.0f}m)", AppKit.NSColor.secondaryLabelColor()))
+            elif mgdl < g["target_low"]:
+                parts.append((text, AppKit.NSColor.systemRedColor()))
+            elif mgdl > g["target_high"]:
+                parts.append((text, AppKit.NSColor.systemOrangeColor()))
+            else:
+                parts.append((text, None))
+        if not parts:
+            parts.append(("🩸 --", AppKit.NSColor.secondaryLabelColor()))
+
+        font = AppKit.NSFont.monospacedDigitSystemFontOfSize_weight_(
+            0, AppKit.NSFontWeightMedium)
+        title = AppKit.NSMutableAttributedString.alloc().init()
+        for text, color in parts:
+            attrs = {AppKit.NSFontAttributeName: font}
+            if color is not None:
+                attrs[AppKit.NSForegroundColorAttributeName] = color
+            title.appendAttributedString_(
+                AppKit.NSAttributedString.alloc().initWithString_attributes_(text, attrs))
+        self.item.button().setAttributedTitle_(title)
+
+
 def _run(glucose_only: bool):
     app_id, icon = (("antmonitor.Glucose", "glucose.ico") if glucose_only
                     else ("antmonitor.HeartRateMonitor", "icon.ico"))
@@ -862,11 +947,26 @@ def _run(glucose_only: bool):
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
         except Exception:
             pass
+    if sys.platform == "darwin":
+        # App menu / Dock name instead of "Python"
+        try:
+            from Foundation import NSBundle
+            info = NSBundle.mainBundle().localizedInfoDictionary() or NSBundle.mainBundle().infoDictionary()
+            info["CFBundleName"] = "Glucose Monitor" if glucose_only else "Heart Rate Monitor"
+        except Exception:
+            pass
     app = QApplication(sys.argv)
     app.setWindowIcon(QIcon(str(Path(__file__).with_name(icon))))
     model = Model(glucose_only=glucose_only)
     win = HeartRateMonitor(model)
     win.show()
+    status_item = None
+    if sys.platform == "darwin":
+        try:
+            status_item = MacStatusItem(model, win)  # noqa: F841 (keep alive)
+        except Exception as e:
+            logger.warning("menu bar item unavailable: %s", e)
+    app.aboutToQuit.connect(model.stop)
     model.start()
     sys.exit(app.exec())
 
