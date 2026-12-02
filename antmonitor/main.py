@@ -16,7 +16,7 @@ from pathlib import Path
 from PyQt6.QtWidgets import QApplication, QMainWindow, QLabel, QVBoxLayout, QWidget
 from PyQt6.QtCore import Qt, QThread, pyqtSignal, QObject, QPointF, QRectF
 from PyQt6.QtGui import (QFont, QKeySequence, QShortcut, QColor, QPainter, QPen,
-                         QPainterPath, QLinearGradient, QBrush)
+                         QPainterPath, QLinearGradient, QBrush, QIcon)
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
@@ -811,7 +811,15 @@ class HeartRateMonitor(QMainWindow):
 
 
 def main():
+    if sys.platform == "win32":
+        # Own taskbar identity (icon/pinning) instead of grouping under python.exe
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("antmonitor.HeartRateMonitor")
+        except Exception:
+            pass
     app = QApplication(sys.argv)
+    app.setWindowIcon(QIcon(str(Path(__file__).with_name("icon.ico"))))
     model = Model()
     win = HeartRateMonitor(model)
     win.show()

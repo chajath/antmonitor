@@ -15,7 +15,19 @@ Desktop application for monitoring heart rate (Bluetooth LE straps such as the C
 
 ## Installation & Usage
 
-### Quick Start with uvx (recommended)
+### Windows app (Start Menu / Desktop shortcut)
+
+```powershell
+.\install_windows.ps1
+```
+
+This creates an environment under `%LOCALAPPDATA%ntmonitor` (an editable
+install of this repo, so `git pull` updates the app) and adds a
+**Heart Rate Monitor** shortcut to the Start Menu and Desktop. It runs without
+a console window and can be pinned to the taskbar. It uses a uv-managed Python
+because the Microsoft Store Python makes the taskbar show the Python icon.
+
+### Quick Start with uvx
 
 ```bash
 uvx --from . antmonitor
