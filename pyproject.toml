@@ -20,6 +20,8 @@ dependencies = [
 
 [project.scripts]
 antmonitor = "antmonitor.main:main"
+antglucose = "antmonitor.main:glucose_main"
 
 [project.gui-scripts]
 antmonitor-gui = "antmonitor.main:main"
+antglucose-gui = "antmonitor.main:glucose_main"

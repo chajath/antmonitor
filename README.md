@@ -23,7 +23,7 @@ Desktop application for monitoring heart rate (Bluetooth LE straps such as the C
 
 This creates an environment under `%LOCALAPPDATA%\antmonitor` (an editable
 install of this repo, so `git pull` updates the app) and adds a
-**Heart Rate Monitor** shortcut to the Start Menu and Desktop. It runs without
+**Heart Rate Monitor** and **Glucose Monitor** shortcuts to the Start Menu and Desktop. It runs without
 a console window and can be pinned to the taskbar. It uses a uv-managed Python
 because the Microsoft Store Python makes the taskbar show the Python icon.
 
@@ -75,6 +75,14 @@ sharing from the LibreLink phone app to a LibreLinkUp account first. Then create
 Readings refresh every minute. LibreLinkUp's own history has 5-minute
 resolution and ends ~20 minutes before the live value, so that stretch is drawn
 as a dashed line until the app has recorded real readings.
+
+## Glucose-only display
+
+A separate **Glucose Monitor** app (`antglucose-gui`, or `antmonitor --glucose`)
+shows just the Libre reading with a 3-hour graph (target range shaded, scale on
+both sides). It never starts Bluetooth or ANT+ heart rate scanning. In the heart
+rate app, if no heart rate has arrived for 30 seconds, the heart rate readout is
+hidden and glucose takes its place.
 
 ## Keyboard Shortcuts
 

@@ -102,7 +102,7 @@ class AntWorker(QThread):
             while self.running:
                 self.msleep(100)
         except Exception as e:
-            self.status_update.emit(f"Error: {e}")
+            self.status_update.emit(f"unavailable ({e or type(e).__name__}; is the dongle plugged in?)")
 
     def stop(self):
         self.running = False
@@ -213,11 +213,13 @@ class BleWorker(QThread):
 
 
 HISTORY_SECS = 10 * 60  # heart rate graph window
+HR_STALE_SECS = 30  # hide the heart rate readout when no reading arrived for this long
 
 LLU_CONFIG_PATH = Path(os.environ.get(
     "ANTMONITOR_LLU_CONFIG", Path.home() / ".antmonitor" / "librelinkup.json"))
 LLU_POLL_SECS = 60
-GLUCOSE_MAX_GAP_SECS = 6 * 60  # longer gaps between readings are drawn as interpolated
+GLUCOSE_MAX_GAP_SECS = 6 * 60
+GLUCOSE_ONLY_WINDOW_SECS = 3 * 3600  # graph window for the glucose-only display  # longer gaps between readings are drawn as interpolated
 TREND_ARROWS = {1: "↓", 2: "↘", 3: "→", 4: "↗", 5: "↑"}
 
 
@@ -378,6 +380,8 @@ class HrDisplay(QWidget):
         super().__init__(parent)
         self.model = model
         self.dark = dark
+        self.glucose_only = model.glucose_only
+        self.window_secs = GLUCOSE_ONLY_WINDOW_SECS if self.glucose_only else HISTORY_SECS
         self.bpm = None
         self.glucose = None
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, dark)
@@ -397,25 +401,25 @@ class HrDisplay(QWidget):
     def timerEvent(self, _e):
         self.update()
 
-    def _glucose_text(self):
-        """Returns (text, QColor) for the latest glucose reading, or None."""
+    def _glucose_parts(self):
+        """Returns (value_text, suffix_text, QColor) for the latest reading, or None.
+        The suffix holds the trend arrow and, when stale, the reading's age."""
         g = self.glucose
         if not g or g.get("mgdl") is None:
             return None
         mgdl = g["mgdl"]
-        text = f"{g['value']:.1f}" if g["mmol"] else f"{mgdl:.0f}"
-        if g["trend"]:
-            text += f" {g['trend']}"
+        value = f"{g['value']:.1f}" if g["mmol"] else f"{mgdl:.0f}"
+        suffix = g["trend"] or ""
         age_min = (time.time() - g["timestamp"]) / 60 if g.get("timestamp") else 0
         if age_min > 10:
-            return f"{text} ({age_min:.0f}m)", QColor("#888888")
+            return value, f"{suffix} ({age_min:.0f}m)".strip(), QColor("#888888")
         if mgdl < g["target_low"]:
             color = "#ff5050" if self.dark else "#c00000"
         elif mgdl > g["target_high"]:
             color = "#ffb030" if self.dark else "#c06000"
         else:
             color = "#60e070" if self.dark else "#008000"
-        return text, QColor(color)
+        return value, suffix, QColor(color)
 
     def paintEvent(self, _e):
         p = QPainter(self)
@@ -463,8 +467,8 @@ class HrDisplay(QWidget):
         factor = 1 / 18.0182 if g.get("mmol") else 1.0
         now = time.time()
         items = sorted(self.model.glucose_history.items())
-        inside = [(t, v * factor) for t, v in items if now - t <= HISTORY_SECS]
-        before = [(t, v * factor) for t, v in items if now - t > HISTORY_SECS]
+        inside = [(t, v * factor) for t, v in items if now - t <= self.window_secs]
+        before = [(t, v * factor) for t, v in items if now - t > self.window_secs]
         if before:
             inside.insert(0, before[-1])
         return inside, bool(g.get("mmol"))
@@ -481,8 +485,10 @@ class HrDisplay(QWidget):
         red = (255, 85, 100) if self.dark else (230, 40, 60)
         green = (90, 220, 110) if self.dark else (0, 140, 40)
 
+        win = self.window_secs
+
         def xpos(age):
-            return plot.right() - age / HISTORY_SECS * plot.width()
+            return plot.right() - age / win * plot.width()
 
         def scale_y(lo, hi):
             return lambda v: plot.bottom() - (v - lo) / (hi - lo) * plot.height()
@@ -500,14 +506,20 @@ class HrDisplay(QWidget):
             p.drawText(rect, int(align | Qt.AlignmentFlag.AlignVCenter), txt)
 
         p.save()
-        # Vertical grid every 2 minutes, time labels along the top
-        for mins in range(0, HISTORY_SECS // 60 + 1, 2):
+        # Vertical time grid (2 min steps for HR, 30 min for glucose-only), labels on top
+        grid_mins = 30 if win > 3600 else 2
+        for mins in range(0, win // 60 + 1, grid_mins):
             x = xpos(mins * 60)
             p.setPen(QPen(grid_c, 1, Qt.PenStyle.DotLine))
             p.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
             if show_axes:
                 p.setPen(QColor(255, 255, 255, 140) if self.dark else QColor(0, 0, 0, 120))
-                txt = "now" if mins == 0 else f"-{mins}m"
+                if mins == 0:
+                    txt = "now"
+                elif mins % 60 == 0:
+                    txt = f"-{mins // 60}h"
+                else:
+                    txt = f"-{mins}m"
                 tw = fm.horizontalAdvance(txt)
                 p.drawText(QPointF(min(max(x - tw / 2, plot.left()), plot.right() - tw),
                                    r.top() + fm.ascent() + 1), txt)
@@ -542,12 +554,23 @@ class HrDisplay(QWidget):
             lo, hi, step = self._nice_scale([v for _, v in gl], 2 if mmol else 40,
                                             (1, 2, 5) if mmol else (10, 20, 50, 100))
             ypos = scale_y(lo, hi)
+            g = self.glucose or {}
+            if self.glucose_only and g.get("target_low") and g.get("target_high"):
+                # Shade the target range
+                factor = 1 / 18.0182 if mmol else 1.0
+                t_lo = max(lo, g["target_low"] * factor)
+                t_hi = min(hi, g["target_high"] * factor)
+                if t_hi > t_lo:
+                    p.fillRect(QRectF(QPointF(plot.left(), ypos(t_hi)), QPointF(plot.right(), ypos(t_lo))),
+                               QColor(*green, 22))
             v = lo
             while v <= hi + 1e-9:
                 if len(hr) < 2:
                     p.setPen(QPen(grid_c, 1))
                     p.drawLine(QPointF(plot.left(), ypos(v)), QPointF(plot.right(), ypos(v)))
                 axis_label(ypos(v), f"{v:g}", green, left=False)
+                if self.glucose_only:
+                    axis_label(ypos(v), f"{v:g}", green, left=True)
                 v += step
 
             p.setClipRect(plot)
@@ -560,15 +583,28 @@ class HrDisplay(QWidget):
                 p.drawLine(QPointF(xpos(now_w - t0), ypos(v0)), QPointF(xpos(now_w - t1), ypos(v1)))
             p.setPen(solid)
             last_t, last_v = gl[-1]
-            if now_w - last_t <= HISTORY_SECS:
+            if now_w - last_t <= win:
                 p.setBrush(QColor(*green, 220))
                 p.drawEllipse(QPointF(xpos(now_w - last_t), ypos(last_v)), 2.5, 2.5)
         p.restore()
 
     def _paint_readout(self, p, plot):
-        """Heart rate, with glucose to its right, sized to fit the plot area."""
-        bpm_text = str(self.bpm) if self.bpm else "--"
-        gl = self._glucose_text()
+        """Big primary number with a smaller secondary text to its right, sized to fit.
+        Normal mode: heart rate + glucose. Glucose-only: glucose + trend/age."""
+        gl = self._glucose_parts()
+        neutral = QColor(255, 255, 255, 235) if self.dark else QColor(0, 0, 0)
+        hist = self.model.hr_history
+        hr_live = bool(self.bpm and hist and time.monotonic() - hist[-1][0] <= HR_STALE_SECS)
+        if self.glucose_only or (not hr_live and gl):
+            # No live heart rate: don't show HR at all, glucose takes the main slot
+            primary = gl[0] if gl else "--"
+            primary_color = gl[2] if gl else neutral
+            secondary = gl[1] if gl else ""
+        else:
+            primary = str(self.bpm) if self.bpm else "--"
+            primary_color = neutral
+            secondary = f"{gl[0]} {gl[1]}".strip() if gl else ""
+        secondary_color = gl[2] if gl else neutral
 
         def fonts(px):
             bf = QFont("Arial")
@@ -583,11 +619,11 @@ class HrDisplay(QWidget):
         def widths(px):
             bf, gf = fonts(px)
             p.setFont(bf)
-            bw = p.fontMetrics().horizontalAdvance(bpm_text)
+            bw = p.fontMetrics().horizontalAdvance(primary)
             gw = 0
-            if gl:
+            if secondary:
                 p.setFont(gf)
-                gw = p.fontMetrics().horizontalAdvance(gl[0]) + px * 0.25
+                gw = p.fontMetrics().horizontalAdvance(secondary) + px * 0.25
             return bw, gw
 
         # Digit cap height is ~0.72em: fill most of the plot height, then fit width
@@ -603,12 +639,12 @@ class HrDisplay(QWidget):
         p.setFont(bf)
         x = plot.center().x() - (bw + gw) / 2
         baseline = plot.center().y() + p.fontMetrics().capHeight() / 2
-        p.setPen(QColor(255, 255, 255, 235) if self.dark else QColor(0, 0, 0))
-        p.drawText(QPointF(x, baseline), bpm_text)
-        if gl:
+        p.setPen(primary_color)
+        p.drawText(QPointF(x, baseline), primary)
+        if secondary:
             p.setFont(gf)
-            p.setPen(gl[1])
-            p.drawText(QPointF(x + bw + px * 0.25, baseline), gl[0])
+            p.setPen(secondary_color)
+            p.drawText(QPointF(x + bw + px * 0.25, baseline), secondary)
 
 
 class Model(QObject):
@@ -620,20 +656,25 @@ class Model(QObject):
 
     BLE_STALE_SECS = 5.0
 
-    def __init__(self):
+    def __init__(self, glucose_only=False):
         super().__init__()
+        self.glucose_only = glucose_only
         self._last_ble = 0.0
         self._source = None
-
-        self.ble_worker = BleWorker()
-        self.ble_worker.bpm_update.connect(self._on_ble_bpm)
-        self.ble_worker.status_update.connect(lambda s: self._log_status("BLE", s))
-
-        self.ant_worker = AntWorker()
-        self.ant_worker.bpm_update.connect(self._on_ant_bpm)
-        self.ant_worker.status_update.connect(lambda s: self._log_status("ANT+", s))
-
         self.hr_history = deque()  # (monotonic time, bpm)
+
+        # Glucose-only mode never creates the HR workers: no BLE scanning, no USB polling
+        self.hr_workers = []
+        if not glucose_only:
+            self.ble_worker = BleWorker()
+            self.ble_worker.bpm_update.connect(self._on_ble_bpm)
+            self.ble_worker.status_update.connect(lambda s: self._log_status("BLE", s))
+
+            self.ant_worker = AntWorker()
+            self.ant_worker.bpm_update.connect(self._on_ant_bpm)
+            self.ant_worker.status_update.connect(lambda s: self._log_status("ANT+", s))
+            self.hr_workers = [self.ble_worker, self.ant_worker]
+
         self.glucose_worker = GlucoseWorker()
         self.glucose_history = {}  # wall-clock timestamp -> mg/dL
         self.glucose_worker.glucose_update.connect(self._on_glucose)
@@ -669,7 +710,7 @@ class Model(QObject):
         self.bpm_changed.emit(bpm)
 
     def _on_glucose(self, g):
-        cutoff = time.time() - 2 * 3600
+        cutoff = time.time() - GLUCOSE_ONLY_WINDOW_SECS - 3600
         for ts, mgdl in g.get("history", []):
             self.glucose_history[ts] = mgdl
         for ts in [t for t in self.glucose_history if t < cutoff]:
@@ -677,14 +718,14 @@ class Model(QObject):
         self.glucose_changed.emit(g)
 
     def start(self):
-        self.ble_worker.start()
-        self.ant_worker.start()
+        for w in self.hr_workers:
+            w.start()
         self.glucose_worker.start()
 
     def stop(self):
         self.glucose_worker.stop()
-        self.ble_worker.stop()
-        self.ant_worker.stop()
+        for w in self.hr_workers:
+            w.stop()
 
 
 class OverlayWindow(QMainWindow):
@@ -761,7 +802,7 @@ class HeartRateMonitor(QMainWindow):
     def __init__(self, model: Model):
         super().__init__()
         self.model = model
-        self.setWindowTitle("ANT+ Heart Rate Monitor")
+        self.setWindowTitle("Glucose" if model.glucose_only else "Heart Rate Monitor")
         # Smaller default size for a minimal display area
         self.setGeometry(100, 100, 240, 150)
         self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
@@ -773,8 +814,9 @@ class HeartRateMonitor(QMainWindow):
         self.overlay = OverlayWindow(model)
         self.overlay.closed.connect(self._on_overlay_closed)
 
-        self.model.source_changed.connect(
-            lambda src: self.setWindowTitle(f"Heart Rate - {src}"))
+        if not model.glucose_only:
+            self.model.source_changed.connect(
+                lambda src: self.setWindowTitle(f"Heart Rate - {src}"))
 
         # shortcuts
         sc_o = QShortcut(QKeySequence('O'), self, activated=self.toggle_overlay)
@@ -810,21 +852,33 @@ class HeartRateMonitor(QMainWindow):
         event.accept()
 
 
-def main():
+def _run(glucose_only: bool):
+    app_id, icon = (("antmonitor.Glucose", "glucose.ico") if glucose_only
+                    else ("antmonitor.HeartRateMonitor", "icon.ico"))
     if sys.platform == "win32":
         # Own taskbar identity (icon/pinning) instead of grouping under python.exe
         try:
             import ctypes
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("antmonitor.HeartRateMonitor")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
         except Exception:
             pass
     app = QApplication(sys.argv)
-    app.setWindowIcon(QIcon(str(Path(__file__).with_name("icon.ico"))))
-    model = Model()
+    app.setWindowIcon(QIcon(str(Path(__file__).with_name(icon))))
+    model = Model(glucose_only=glucose_only)
     win = HeartRateMonitor(model)
     win.show()
     model.start()
     sys.exit(app.exec())
+
+
+def main():
+    """Heart rate (BLE/ANT+) with glucose alongside; `--glucose` for glucose only."""
+    _run("--glucose" in sys.argv[1:])
+
+
+def glucose_main():
+    """Glucose-only display (LibreLinkUp); no heart rate sensors are touched."""
+    _run(True)
 
 
 if __name__ == '__main__':

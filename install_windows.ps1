@@ -29,19 +29,22 @@ if ($LASTEXITCODE -ne 0) { throw "uv venv failed" }
 & $uv pip install --quiet --python (Join-Path $venv "Scripts\python.exe") -e $root
 if ($LASTEXITCODE -ne 0) { throw "uv pip install failed" }
 
-$exe = Join-Path $venv "Scripts\antmonitor-gui.exe"
-$icon = Join-Path $root "antmonitor\icon.ico"
 $shell = New-Object -ComObject WScript.Shell
-$targets = @(
-    (Join-Path ([Environment]::GetFolderPath("Programs")) "Heart Rate Monitor.lnk"),
-    (Join-Path ([Environment]::GetFolderPath("Desktop")) "Heart Rate Monitor.lnk")
+$apps = @(
+    @{ Name = "Heart Rate Monitor"; Exe = "antmonitor-gui.exe"; Icon = "icon.ico";
+       Description = "Heart rate (BLE/ANT+) and Libre glucose overlay" },
+    @{ Name = "Glucose Monitor"; Exe = "antglucose-gui.exe"; Icon = "glucose.ico";
+       Description = "FreeStyle Libre glucose overlay (LibreLinkUp)" }
 )
-foreach ($lnkPath in $targets) {
-    $lnk = $shell.CreateShortcut($lnkPath)
-    $lnk.TargetPath = $exe
-    $lnk.WorkingDirectory = $root
-    $lnk.IconLocation = "$icon,0"
-    $lnk.Description = "Heart rate (BLE/ANT+) and Libre glucose overlay"
-    $lnk.Save()
-    Write-Host "Created $lnkPath"
+foreach ($app in $apps) {
+    foreach ($folder in @("Programs", "Desktop")) {
+        $lnkPath = Join-Path ([Environment]::GetFolderPath($folder)) "$($app.Name).lnk"
+        $lnk = $shell.CreateShortcut($lnkPath)
+        $lnk.TargetPath = Join-Path $venv "Scripts\$($app.Exe)"
+        $lnk.WorkingDirectory = $root
+        $lnk.IconLocation = (Join-Path $root "antmonitor\$($app.Icon)") + ",0"
+        $lnk.Description = $app.Description
+        $lnk.Save()
+        Write-Host "Created $lnkPath"
+    }
 }
