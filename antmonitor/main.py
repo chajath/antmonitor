@@ -14,7 +14,7 @@ from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from PyQt6.QtWidgets import QApplication, QMainWindow, QLabel, QVBoxLayout, QWidget
-from PyQt6.QtCore import Qt, QThread, pyqtSignal, QObject, QPointF, QRectF
+from PyQt6.QtCore import Qt, QThread, pyqtSignal, QObject, QPointF, QRectF, QTimer
 from PyQt6.QtGui import (QFont, QKeySequence, QShortcut, QColor, QPainter, QPen,
                          QPainterPath, QLinearGradient, QBrush, QIcon)
 
@@ -753,7 +753,12 @@ class OverlayWindow(QMainWindow):
 
     def __init__(self, model):
         super().__init__(None)
-        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
+        flags = Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint
+        if sys.platform != "darwin":
+            # Tool keeps the overlay out of the Windows taskbar; on macOS Qt drops a
+            # Tool window back to normal level whenever the app loses focus
+            flags |= Qt.WindowType.Tool
+        self.setWindowFlags(flags)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
         self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
@@ -782,6 +787,7 @@ class OverlayWindow(QMainWindow):
     def showEvent(self, event):
         super().showEvent(event)
         _mac_pin_on_top(self)
+        QTimer.singleShot(0, lambda: _mac_pin_on_top(self))  # after Qt applies its own level
 
     def close_overlay(self):
         self.hide()
@@ -853,6 +859,7 @@ class HeartRateMonitor(QMainWindow):
     def showEvent(self, event):
         super().showEvent(event)
         _mac_pin_on_top(self)
+        QTimer.singleShot(0, lambda: _mac_pin_on_top(self))  # after Qt applies its own level
 
     def toggle_overlay(self):
         if self.overlay.isVisible():
@@ -996,6 +1003,10 @@ def _run(glucose_only: bool):
         except Exception as e:
             logger.warning("menu bar item unavailable: %s", e)
     app.aboutToQuit.connect(model.stop)
+    if sys.platform == "darwin":
+        # Qt resets window levels when the app gains or loses focus; pin again each time
+        app.applicationStateChanged.connect(lambda _s: QTimer.singleShot(0, lambda: [
+            _mac_pin_on_top(w) for w in (win, win.overlay) if w.isVisible()]))
     model.start()
     sys.exit(app.exec())
 
