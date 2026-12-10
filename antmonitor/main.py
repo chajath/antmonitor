@@ -728,6 +728,26 @@ class Model(QObject):
             w.stop()
 
 
+def _mac_pin_on_top(widget):
+    """macOS: keep a window above other apps' windows even when this app is inactive,
+    on every Space and over full-screen apps (Qt's StaysOnTop hint alone loses that)."""
+    if sys.platform != "darwin":
+        return
+    try:
+        import AppKit
+        import objc
+        ns_window = objc.objc_object(c_void_p=int(widget.winId())).window()
+        if ns_window is None:
+            return
+        ns_window.setLevel_(AppKit.NSFloatingWindowLevel)
+        ns_window.setHidesOnDeactivate_(False)
+        ns_window.setCollectionBehavior_(
+            AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+            | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary)
+    except Exception as e:
+        logger.debug("could not pin window on top: %s", e)
+
+
 class OverlayWindow(QMainWindow):
     closed = pyqtSignal()
 
@@ -736,6 +756,7 @@ class OverlayWindow(QMainWindow):
         self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
 
         central = QWidget()
         central.setObjectName("overlayCentral")
@@ -757,6 +778,10 @@ class OverlayWindow(QMainWindow):
         self._resizing = False
         self._resize_start = None
         self._mouse_start = None
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        _mac_pin_on_top(self)
 
     def close_overlay(self):
         self.hide()
@@ -824,6 +849,10 @@ class HeartRateMonitor(QMainWindow):
         sc_esc = QShortcut(QKeySequence('Esc'), self, activated=self.exit_overlay)
         sc_esc.setContext(Qt.ShortcutContext.ApplicationShortcut)
 
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        _mac_pin_on_top(self)
 
     def toggle_overlay(self):
         if self.overlay.isVisible():

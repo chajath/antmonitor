@@ -1,7 +1,7 @@
 #!/bin/bash
 # Installs antmonitor as a macOS app: a dedicated environment under
 # ~/Library/Application Support/antmonitor (editable install of this repo, so
-# `git pull` updates the app) plus "Glucose Monitor.app" in ~/Applications.
+# `git pull` updates the app) plus "Glucose Monitor.app" in /Applications.
 #
 # Pass --with-hr to also create "Heart Rate Monitor.app" (BLE / ANT+).
 set -euo pipefail
@@ -9,7 +9,7 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")" && pwd)"
 app_home="$HOME/Library/Application Support/antmonitor"
 venv="$app_home/venv"
-apps_dir="$HOME/Applications"
+apps_dir="${ANTMONITOR_APPS_DIR:-/Applications}"
 
 uv="$(command -v uv || true)"
 if [ -z "$uv" ]; then
@@ -22,8 +22,12 @@ UV_PYTHON_PREFERENCE=only-managed "$uv" venv --quiet --allow-existing --python 3
 "$uv" pip install --quiet --python "$venv/bin/python" -e "$root"
 
 make_app() {
-    local name="$1" script="$2" ico="$3" bundle_id="$4"
+    local name="$1" entry="$2" ico="$3" bundle_id="$4"
     local app="$apps_dir/$name.app"
+    # A copy of the (statically linked) venv Python named after the app, so the Dock
+    # and Activity Monitor show "Glucose Monitor" rather than "python3.12"
+    local exe="$venv/bin/$name"
+    cp -f "$(readlink -f "$venv/bin/python")" "$exe"
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
@@ -37,9 +41,9 @@ make_app() {
     # macOS hides menu bar items of a Python process exec'd from a script bundle.
     cat > "$app/Contents/MacOS/launcher" <<EOF
 #!/bin/bash
-pgrep -qf "$venv/bin/$script" && exit 0
+pgrep -qf "^$exe -c" && exit 0
 cd "$root"
-"$venv/bin/$script" "\$@" >>"$app_home/$script.log" 2>&1 &
+"$exe" -c "import antmonitor.main as m; m.$entry()" >>"$app_home/$entry.log" 2>&1 &
 disown
 EOF
     chmod +x "$app/Contents/MacOS/launcher"
@@ -58,6 +62,8 @@ EOF
     <key>CFBundleShortVersionString</key><string>1.0.0</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSHighResolutionCapable</key><true/>
+    <!-- The launcher exits once Python is up; Python shows the Dock icon itself -->
+    <key>LSUIElement</key><true/>
     <key>NSBluetoothAlwaysUsageDescription</key><string>Reads heart rate from a Bluetooth chest strap.</string>
 </dict>
 </plist>
@@ -68,9 +74,9 @@ EOF
     echo "Created $app"
 }
 
-make_app "Glucose Monitor" antglucose-gui glucose.ico io.github.chajath.antmonitor.glucose
+make_app "Glucose Monitor" glucose_main glucose.ico io.github.chajath.antmonitor.glucose
 if [ "${1:-}" = "--with-hr" ]; then
-    make_app "Heart Rate Monitor" antmonitor-gui icon.ico io.github.chajath.antmonitor.hr
+    make_app "Heart Rate Monitor" main icon.ico io.github.chajath.antmonitor.hr
 fi
 
 cfg="${ANTMONITOR_LLU_CONFIG:-$HOME/.antmonitor/librelinkup.json}"
