@@ -220,6 +220,10 @@ LLU_CONFIG_PATH = Path(os.environ.get(
 LLU_POLL_SECS = 60
 GLUCOSE_MAX_GAP_SECS = 6 * 60
 GLUCOSE_ONLY_WINDOW_SECS = 3 * 3600  # graph window for the glucose-only display  # longer gaps between readings are drawn as interpolated
+A1C_WINDOW_SECS = 24 * 3600  # moving average behind the estimated A1c (glucose-only display)
+A1C_BUCKET_SECS = 5 * 60  # readings averaged per bucket so 1-min live values don't outweigh 5-min history
+A1C_MIN_COVERAGE_SECS = 3600
+GLUCOSE_STORE_PATH = LLU_CONFIG_PATH.parent / "glucose_history.json"
 TREND_ARROWS = {1: "↓", 2: "↘", 3: "→", 4: "↗", 5: "↑"}
 
 
@@ -446,6 +450,15 @@ class HrDisplay(QWidget):
         self._paint_graph(p, r, plot, fm, label_w, show_axes)
         self._paint_readout(p, plot)
 
+    def _a1c_text(self):
+        """Estimated A1c from the 24h moving average (shorter while history fills up)."""
+        est = self.model.a1c_estimate()
+        if not est:
+            return None
+        a1c, _mean, hours = est
+        span = "24h" if hours >= 23.5 else f"{hours:.0f}h"
+        return f"A1c ≈ {a1c:.1f}% · {span}"
+
     @staticmethod
     def _nice_scale(values, min_span, steps):
         """Round a value range to tick multiples. Returns (lo, hi, step)."""
@@ -605,6 +618,10 @@ class HrDisplay(QWidget):
             primary_color = neutral
             secondary = f"{gl[0]} {gl[1]}".strip() if gl else ""
         secondary_color = gl[2] if gl else neutral
+        # Glucose-only: estimated A1c under the number, at 1/3 of its size
+        footer = self._a1c_text() if self.glucose_only else None
+        FOOT = 1 / 3  # footer font size relative to the number
+        GAP = 0.15  # gap between number and footer, in number-font px
 
         def fonts(px):
             bf = QFont("Arial")
@@ -626,19 +643,47 @@ class HrDisplay(QWidget):
                 gw = p.fontMetrics().horizontalAdvance(secondary) + px * 0.25
             return bw, gw
 
+        def footer_font(px):
+            f = QFont("Arial")
+            f.setBold(True)
+            f.setPixelSize(max(1, int(px * FOOT)))
+            return f
+
         # Digit cap height is ~0.72em: fill most of the plot height, then fit width
-        px = plot.height() * 0.9 / 0.72
+        block = 0.72 + ((GAP + 1.15 * FOOT) if footer else 0)  # block height in px units
+        px = plot.height() * 0.9 / block
         bw, gw = widths(px)
         avail = plot.width() * 0.92
         if bw + gw > avail:
             px *= avail / (bw + gw)
+        if footer:
+            p.setFont(footer_font(px))
+            fw = p.fontMetrics().horizontalAdvance(footer)
+            if fw > avail:
+                px *= avail / fw
         px = max(self.MIN_BPM_PX, px)
         bw, gw = widths(px)
         bf, gf = fonts(px)
 
         p.setFont(bf)
+        cap = p.fontMetrics().capHeight()
         x = plot.center().x() - (bw + gw) / 2
-        baseline = plot.center().y() + p.fontMetrics().capHeight() / 2
+        if footer:
+            p.setFont(footer_font(px))
+            ffm = p.fontMetrics()
+            top = plot.center().y() - (cap + px * GAP + ffm.height()) / 2
+            baseline = top + cap
+            # Outline in the background colour keeps it readable over the graph line
+            path = QPainterPath()
+            path.addText(QPointF(plot.center().x() - ffm.horizontalAdvance(footer) / 2,
+                                 baseline + px * GAP + ffm.ascent()), p.font(), footer)
+            halo = QColor(0, 0, 0, 160) if self.dark else QColor(240, 240, 240)
+            p.strokePath(path, QPen(halo, max(2.0, px * FOOT * 0.18), Qt.PenStyle.SolidLine,
+                                    Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.fillPath(path, neutral)
+            p.setFont(bf)
+        else:
+            baseline = plot.center().y() + cap / 2
         p.setPen(primary_color)
         p.drawText(QPointF(x, baseline), primary)
         if secondary:
@@ -677,6 +722,8 @@ class Model(QObject):
 
         self.glucose_worker = GlucoseWorker()
         self.glucose_history = {}  # wall-clock timestamp -> mg/dL
+        if glucose_only:
+            self._load_glucose_store()
         self.glucose_worker.glucose_update.connect(self._on_glucose)
         self.glucose_worker.status_update.connect(lambda s: self._log_status("Libre", s))
 
@@ -709,12 +756,51 @@ class Model(QObject):
             self.hr_history.popleft()
         self.bpm_changed.emit(bpm)
 
+    def _glucose_keep_secs(self):
+        # Glucose-only keeps a day (A1c average) and saves it, since LibreLinkUp only serves ~12h
+        return (A1C_WINDOW_SECS if self.glucose_only else GLUCOSE_ONLY_WINDOW_SECS) + 3600
+
+    def _load_glucose_store(self):
+        try:
+            data = json.loads(GLUCOSE_STORE_PATH.read_text(encoding="utf-8"))
+            cutoff = time.time() - self._glucose_keep_secs()
+            self.glucose_history.update(
+                (float(ts), float(v)) for ts, v in data if float(ts) >= cutoff)
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            logger.warning("could not read %s: %s", GLUCOSE_STORE_PATH, e)
+
+    def _save_glucose_store(self):
+        try:
+            tmp = GLUCOSE_STORE_PATH.with_suffix(".tmp")
+            tmp.write_text(json.dumps(sorted(self.glucose_history.items())), encoding="utf-8")
+            tmp.replace(GLUCOSE_STORE_PATH)
+        except Exception as e:
+            logger.warning("could not save %s: %s", GLUCOSE_STORE_PATH, e)
+
+    def a1c_estimate(self):
+        """(estimated A1c %, mean mg/dL, hours covered) over the last 24h, or None.
+        Uses GMI (Bergenstal 2018), the CGM-based A1c estimate: 3.31 + 0.02392 * mean mg/dL."""
+        cutoff = time.time() - A1C_WINDOW_SECS
+        buckets = {}
+        for ts, mgdl in self.glucose_history.items():
+            if ts >= cutoff:
+                buckets.setdefault(int(ts // A1C_BUCKET_SECS), []).append(mgdl)
+        if len(buckets) * A1C_BUCKET_SECS < A1C_MIN_COVERAGE_SECS:
+            return None
+        mean = sum(sum(v) / len(v) for v in buckets.values()) / len(buckets)
+        covered = min(A1C_WINDOW_SECS, len(buckets) * A1C_BUCKET_SECS) / 3600
+        return 3.31 + 0.02392 * mean, mean, covered
+
     def _on_glucose(self, g):
-        cutoff = time.time() - GLUCOSE_ONLY_WINDOW_SECS - 3600
+        cutoff = time.time() - self._glucose_keep_secs()
         for ts, mgdl in g.get("history", []):
             self.glucose_history[ts] = mgdl
         for ts in [t for t in self.glucose_history if t < cutoff]:
             del self.glucose_history[ts]
+        if self.glucose_only:
+            self._save_glucose_store()
         self.glucose_changed.emit(g)
 
     def start(self):
