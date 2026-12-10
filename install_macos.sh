@@ -20,14 +20,15 @@ fi
 mkdir -p "$app_home" "$apps_dir"
 UV_PYTHON_PREFERENCE=only-managed "$uv" venv --quiet --allow-existing --python 3.12 "$venv"
 "$uv" pip install --quiet --python "$venv/bin/python" -e "$root"
+# Python install the venv was made from (stable path across patch upgrades): the app
+# launchers link its libpython
+py_root="$(dirname "$(sed -n 's/^home = //p' "$venv/pyvenv.cfg")")"
+command -v clang >/dev/null || { echo "clang not found: run 'xcode-select --install'" >&2; exit 1; }
 
 make_app() {
     local name="$1" entry="$2" ico="$3" bundle_id="$4"
     local app="$apps_dir/$name.app"
-    # A copy of the (statically linked) venv Python named after the app, so the Dock
-    # and Activity Monitor show "Glucose Monitor" rather than "python3.12"
-    local exe="$venv/bin/$name"
-    cp -f "$(readlink -f "$venv/bin/python")" "$exe"
+    rm -f "$venv/bin/$name"  # renamed Python copy from older installs
     rm -rf "$app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 
@@ -37,16 +38,26 @@ make_app() {
     sips -s format icns "$tmp/icon.png" --out "$app/Contents/Resources/icon.icns" >/dev/null
     rm -rf "$tmp"
 
-    # The launcher starts Python as its own process and exits instead of exec'ing it:
-    # macOS hides menu bar items of a Python process exec'd from a script bundle.
-    cat > "$app/Contents/MacOS/launcher" <<EOF
-#!/bin/bash
-pgrep -qf "^$exe -c" && exit 0
-cd "$root"
-"$exe" -c "import antmonitor.main as m; m.$entry()" >>"$app_home/$entry.log" 2>&1 &
-disown
-EOF
-    chmod +x "$app/Contents/MacOS/launcher"
+    # Native executable that runs the venv's Python in-process, so the running app *is*
+    # this bundle (Dock name, icon, pinning, single instance). See macos/launcher.c.
+    local build
+    build="$(mktemp -d)"
+    "$venv/bin/python" - "$venv/bin/python" "$entry" "$app_home/$entry.log" > "$build/config.h" <<'PY'
+import json, sys
+venv_python, entry, log = sys.argv[1:]
+print(f"#define VENV_PYTHON {json.dumps(venv_python)}")
+print(f"#define ENTRY {json.dumps(entry)}")
+print(f"#define LOG_PATH {json.dumps(repr(log))}")
+PY
+    clang -O2 -include "$build/config.h" -I"$py_root/include/python3.12" \
+        -L"$py_root/lib" -lpython3.12 -Wl,-rpath,"$py_root/lib" \
+        -o "$app/Contents/MacOS/$name" "$root/macos/launcher.c"
+    # libpython's install name is the versioned folder (e.g. 3.12.14); use the stable
+    # path so uv patch upgrades don't break the app, then re-sign (required on arm64)
+    install_name_tool -change "$(otool -D "$py_root/lib/libpython3.12.dylib" | tail -1)" \
+        "$py_root/lib/libpython3.12.dylib" "$app/Contents/MacOS/$name" 2>/dev/null
+    codesign --force -s - "$app/Contents/MacOS/$name" 2>/dev/null
+    rm -rf "$build"
 
     cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -56,14 +67,12 @@ EOF
     <key>CFBundleName</key><string>$name</string>
     <key>CFBundleDisplayName</key><string>$name</string>
     <key>CFBundleIdentifier</key><string>$bundle_id</string>
-    <key>CFBundleExecutable</key><string>launcher</string>
+    <key>CFBundleExecutable</key><string>$name</string>
     <key>CFBundleIconFile</key><string>icon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.0.0</string>
     <key>LSMinimumSystemVersion</key><string>11.0</string>
     <key>NSHighResolutionCapable</key><true/>
-    <!-- The launcher exits once Python is up; Python shows the Dock icon itself -->
-    <key>LSUIElement</key><true/>
     <key>NSBluetoothAlwaysUsageDescription</key><string>Reads heart rate from a Bluetooth chest strap.</string>
 </dict>
 </plist>

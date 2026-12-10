@@ -34,7 +34,7 @@ because the Microsoft Store Python makes the taskbar show the Python icon.
 ./install_macos.sh --with-hr  # also Heart Rate Monitor.app (BLE / ANT+)
 ```
 
-Needs `uv` (`brew install uv`). The environment lives in
+Needs `uv` (`brew install uv`) and the Xcode command line tools (`xcode-select --install`), which build each app's small launcher ([macos/launcher.c](macos/launcher.c)) that runs Python inside the app. The environment lives in
 `~/Library/Application Support/antmonitor` (an editable install, so `git pull`
 updates the app) and logs go to `glucose_main.log` there. The first run
 creates an empty `~/.antmonitor/librelinkup.json` (mode 600) for your
