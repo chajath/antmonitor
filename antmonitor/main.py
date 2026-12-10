@@ -457,7 +457,7 @@ class HrDisplay(QWidget):
             return None
         a1c, _mean, hours = est
         span = "24h" if hours >= 23.5 else f"{hours:.0f}h"
-        return f"A1c ≈ {a1c:.1f}% · {span}"
+        return f"{a1c:.1f}% {span}"
 
     @staticmethod
     def _nice_scale(values, min_span, steps):
@@ -673,13 +673,18 @@ class HrDisplay(QWidget):
             ffm = p.fontMetrics()
             top = plot.center().y() - (cap + px * GAP + ffm.height()) / 2
             baseline = top + cap
-            # Outline in the background colour keeps it readable over the graph line
+            # Soft drop shadow lifts it off the graph line
             path = QPainterPath()
             path.addText(QPointF(plot.center().x() - ffm.horizontalAdvance(footer) / 2,
                                  baseline + px * GAP + ffm.ascent()), p.font(), footer)
-            halo = QColor(0, 0, 0, 160) if self.dark else QColor(240, 240, 240)
-            p.strokePath(path, QPen(halo, max(2.0, px * FOOT * 0.18), Qt.PenStyle.SolidLine,
-                                    Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            fpx = px * FOOT
+            off = max(1.0, fpx * 0.07)
+            shadow = path.translated(off, off)
+            alpha = 150 if self.dark else 45
+            for width, a in ((fpx * 0.22, alpha // 5), (fpx * 0.12, alpha // 3)):  # blur
+                p.strokePath(shadow, QPen(QColor(0, 0, 0, a), width, Qt.PenStyle.SolidLine,
+                                          Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.fillPath(shadow, QColor(0, 0, 0, alpha))
             p.fillPath(path, neutral)
             p.setFont(bf)
         else:
